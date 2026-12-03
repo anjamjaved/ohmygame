@@ -431,30 +431,33 @@ export function PluginsSettings({ pluginId, section, tab: routeTab, onPluginChan
   </>;
 
   const pageError = error ?? everyProject.error ?? pluginMenu.error;
-  return <section ref={pageRef} className="plugins-page">
+  // Only a plugin's own page reads at the narrow width; the cards and the list beside a plugin widen.
+  const ownPage = Boolean(page && !inInstalled && !split);
+  // A list beside a plugin takes the window's height, and each scrolls on its own.
+  const besideList = split || (phase === "ready" && inInstalled && (installedGroups.length > 0 || showInstalledDetail));
+  return <section ref={pageRef} className={`plugins-page${ownPage ? "" : " page-wide"}${besideList ? " is-split" : ""}`}>
     {safeMode ? <div className="plugins-safe-mode"><Alert tone="danger" title={t("pluginSafeMode.title")} action={runtimeService
       ? <Button size="sm" onClick={() => restart(false)}>{t("pluginSafeMode.restartNormally")}</Button> : undefined}>
       {t("pluginSafeMode.hint")}
     </Alert></div> : null}
     {phase === "ready" && pageError ? <Alert tone="danger" title={pageError} /> : null}
-    {page && !inInstalled && !split ? <>
+    {ownPage ? <>
       <div className="plugins-back">
         <Button variant="ghost" icon={<ChevronLeft size="sm" />} onClick={showCatalog}>{t("plugins.title")}</Button>
       </div>
       {pluginPage()}
     </> : <>
-      <SidebarPageHeader title={t("plugins.title")} actions={<div className="plugins-toolbar">
+      <SidebarPageHeader title={t("plugins.title")} lead={<Tabs<PluginsTab> variant="pills" label={t("plugins.title")} value={tab} onChange={setTab} tabs={[
+        { value: "discover", label: t("plugins.discoverTab") },
+        { value: "installed", label: t("plugins.installedTab"), attention: toUpdate.length ? t("plugins.updatesAvailable") : undefined },
+        { value: "mine", label: t("plugins.mineTab"), attention: toUpdate.some(({ plugin }) => isMine(plugin)) ? t("plugins.updatesAvailable") : undefined },
+      ]} />} actions={<div className="plugins-toolbar">
         {/* One search for whichever tab is open. */}
         <SearchInput value={query} onChange={search} placeholder={t(tab === "installed" ? "plugins.searchInstalled" : tab === "mine" ? "plugins.searchMine" : "plugins.search")} label={t("plugins.searchLabel")} />
         <DropdownMenu placement="bottom-end" items={addItems} trigger={(props) => (
           <Button {...props} variant="primary" icon={<CirclePlus size="sm" />}>{t("plugins.add")}</Button>
         )} />
       </div>} />
-      <Tabs<PluginsTab> variant="pills" label={t("plugins.title")} value={tab} onChange={setTab} tabs={[
-        { value: "discover", label: t("plugins.discoverTab") },
-        { value: "installed", label: t("plugins.installedTab"), attention: toUpdate.length ? t("plugins.updatesAvailable") : undefined },
-        { value: "mine", label: t("plugins.mineTab"), attention: toUpdate.some(({ plugin }) => isMine(plugin)) ? t("plugins.updatesAvailable") : undefined },
-      ]} />
       <div className="plugins-panel" role="tabpanel" aria-label={t(`plugins.${tab}Tab`)}>
         {/* An open plugin's page says itself when it's loading, and keeps what's typed in it while the service reconnects. */}
         {split ? discoverTab : <>
