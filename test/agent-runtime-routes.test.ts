@@ -3,7 +3,8 @@ import type { PluginSessionRequest, PluginSessionResults } from "../src/shared/p
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import os, { tmpdir } from "node:os";
 import path from "node:path";
-import { ConversationManager } from "../src/daemon/conversations.js";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { ConversationManager, sessionDirectory } from "../src/daemon/conversations.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentRuntimeService } from "../src/daemon/agent-runtimes/service.js";
 import { AgentRuntimeSettingsStore } from "../src/daemon/agent-runtimes/settings.js";
@@ -137,6 +138,17 @@ async function start(source = FAKE_CLAUDE) {
     binaryPath: path.join(dataDirectory, "missing-opencode"),
   });
   return { app, call, claude, dataDirectory };
+}
+
+/** These App Server fixtures predate the transport entry in newly created conversations. */
+async function legacyCodexChat(project: ProjectState): Promise<string> {
+  const manager = SessionManager.create(project.workspacePath, sessionDirectory(project));
+  manager.appendModelChange("codex-cli", "gpt-test");
+  const entries = [manager.getHeader(), ...manager.getEntries()];
+  const file = manager.getSessionFile()!;
+  await mkdir(path.dirname(file), { recursive: true });
+  await writeFile(file, entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+  return `/projects/${project.id}/conversations/${manager.getSessionId()}`;
 }
 
 /** An agent that speaks the Agent Client Protocol with `--acp`, as a plugin declares it. */
@@ -288,6 +300,17 @@ describe("coding agent routes", () => {
       ).toBe(400);
   });
 
+  it("refuses to stop a Codex task of a conversation with no running agent, or one that does not exist", async () => {
+    const { call } = await start();
+    const project = (await call<ProjectState>("POST", "/projects", {})).body;
+    const chat = (await call<ConversationSummary>("POST", `/projects/${project.id}/conversations`, {})).body;
+    const cancel = (projectId: string, conversationId: string) =>
+      call<{ error: string }>("POST", `/projects/${projectId}/conversations/${conversationId}/native-tasks/task-1/cancel`);
+    expect(await cancel(project.id, chat.id)).toEqual({ status: 409, body: { error: "The agent has no active native tasks" } });
+    expect((await cancel(project.id, "missing")).status).toBe(404);
+    expect((await cancel("missing", chat.id)).status).toBe(404);
+  });
+
   it.skipIf(process.platform === "win32")("isolates Codex account homes, login, catalogs, usage and shared servers", async () => {
     const identity = vi.spyOn(codexPool, "codexServerIdentity");
     const { call, dataDirectory } = await start();
@@ -313,8 +336,7 @@ describe("coding agent routes", () => {
     expect(profiles.find((profile) => profile.id === work.id)).toMatchObject({auth:{account:"work@example.com"},limits:[{usedPercent:47}]});
     const project = (await call<ProjectState>("POST", "/projects", {})).body;
     const create = async (profileId: string) => {
-      const chat = (await call<ConversationSummary>("POST", `/projects/${project.id}/conversations`, { model: { provider: "codex-cli", id: "gpt-test" } })).body;
-      const base = `/projects/${project.id}/conversations/${chat.id}`;
+      const base = await legacyCodexChat(project);
       expect((await call("PUT", `${base}/account-profile`, {runtime:"codex-cli",profileId})).status).toBe(200);
       return base;
     };
@@ -522,11 +544,9 @@ describe("coding agent routes", () => {
     const profile = (await call<AgentAccountProfile>("POST", "/agent-runtimes/codex-cli/profiles", { name: "Work" })).body;
     await call("PATCH", "/agent-runtimes/codex-cli", { defaultProfileId: profile.id });
     const project = (await call<ProjectState>("POST", "/projects", {})).body;
-    const create = async () => {
-      const chat = (await call<ConversationSummary>("POST", `/projects/${project.id}/conversations`, { model: { provider: "codex-cli", id: "gpt-test" } })).body;
-      return `/projects/${project.id}/conversations/${chat.id}`;
-    };
-    const base = await create(), untouched = await create();
+    const base = await legacyCodexChat(project), untouched = await legacyCodexChat(project);
+    for (const chat of [base, untouched])
+      expect((await call("PUT", `${chat}/account-profile`, { runtime: "codex-cli", profileId: profile.id })).status).toBe(200);
     // A coding agent's own instructions are its own: only what OhMyGame adds is shown.
     const instructions = (await call<ConversationInstructions>("GET", `${base}/instructions`)).body;
     expect(instructions).toMatchObject({ kind: "coding-agent", runtime: "codex-cli" });

@@ -19,13 +19,13 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { createTrackedWriteTool, fileChangeMetadata } from "./file-line-changes.js";
 import { readWorkspaceNotice } from "./workspace-notice.js";
-import type { PromptSource, AgentContextUsage, AgentMessagePhase, AgentReasoningLevel, AgentStatus, CheckpointChangeItem, ConversationAgentState, ConversationAttachment, PendingPrompt, PlanState, PluginMention, PromptMode, ProjectAgentActivity, ProjectState, PromptImage, PromptReference, QuestionnaireAnswer, QuestionnaireQuestion, QuestionnaireInput, QuestionnaireResponse, QuestionnaireResult, ResponsesTransportMode, ThreadItem, ThreadItemError, ToolArtifact, TurnChanges } from "../shared/contracts.js";
+import type { PromptSource, AgentContextUsage, AgentMessagePhase, AgentReasoningLevel, AgentStatus, CheckpointChangeItem, ConversationAgentState, ConversationAttachment, NativeActivity, PendingPrompt, PlanState, PluginMention, PromptMode, ProjectAgentActivity, ProjectState, PromptImage, PromptReference, QuestionnaireAnswer, QuestionnaireQuestion, QuestionnaireInput, QuestionnaireResponse, QuestionnaireResult, ResponsesTransportMode, ThreadItem, ThreadItemError, ToolArtifact, TurnChanges } from "../shared/contracts.js";
 import { hasPluginMentionToken, parsePluginMentions, serializePluginMentions } from "../shared/plugins.js";
 import type { RuntimeEventBus } from "../shared/events.js";
 import { terminalAgentItemId } from "../shared/turns.js";
 import type { AgentRuntimeId, ApprovalDecision, ApprovalRequestDetails } from "../shared/agent-runtimes.js";
 import { NATIVE_FAST_MODE_ENTRY, NATIVE_REASONING_ENTRY, savedConversationReasoningLevel, type StoredConversation } from "./conversations.js";
-import { replayNativeMessages } from "./agent-runtimes/replay.js";
+import { AGENT_TURN_ENTRY, replayNativeMessages } from "./agent-runtimes/replay.js";
 import { PROPOSED_PLAN_TOOL } from "./agent-runtimes/driver-context.js";
 import { invokedSkills } from "./agent-runtimes/skills.js";
 import {
@@ -57,7 +57,9 @@ export type NativeRetryDetails = Pick<Extract<ThreadItem, { type: "retry" }>, "a
 export type CodingSessionEvent = AgentSessionEvent
   | ({ type: "native_retry_start" } & NativeRetryDetails)
   | { type: "native_retry_recovered" }
-  | { type: "native_turn_error"; message: string };
+  | { type: "native_turn_error"; message: string }
+  /** The coding agent began a turn by itself; `done` settles when the run it starts is over. */
+  | { type: "agent_turn_start"; done: Promise<void> };
 
 export interface CodingSession {
   readonly messages: readonly unknown[];
@@ -79,7 +81,11 @@ export interface CodingSession {
   steer?(prompt: string, images?: PiPromptImage[]): Promise<unknown>;
   compact?(customInstructions?: string): Promise<unknown>;
   abortCompaction?(): void;
+  onAgentTurnReady?(schedule: (start: () => boolean) => void): void;
   getContextUsage?(): AgentContextUsage | undefined;
+  nativeActivity?(): NativeActivity | undefined;
+  answerNativeApproval?(requestId: string, decision: ApprovalDecision): boolean;
+  cancelNativeTask?(id: string): Promise<void>;
   clearQueue?(): { steering: string[]; followUp: string[] };
   navigateTree?(targetId: string, options?: { summarize?: boolean }): Promise<{ editorText?: string; cancelled: boolean }>;
   abort(): Promise<void>;
@@ -240,6 +246,14 @@ export function conversationItems(
       if (item?.type === "agentMessage" && item.status === "failed") items[previous] = { ...item, error };
       else items.push({ id: entry.id, turnId, type: "agentMessage", text: "", status: "failed", error, timestamp: Date.parse(entry.timestamp) });
       turnFinished = true;
+      continue;
+    }
+    if (entry.type === "custom" && entry.customType === AGENT_TURN_ENTRY) {
+      if (record(entry.data)?.version !== 1) continue;
+      turnId = entry.id;
+      turnFinished = false;
+      storedPrompt = undefined;
+      checkpointId = undefined;
       continue;
     }
     if (entry.type === "custom" && entry.customType === "ohmygame-user-input") {
@@ -501,6 +515,10 @@ interface ActiveTurn {
   left?: readonly SessionEntry[];
   prompt: string;
   source?: PromptSource;
+  /** The coding agent began this turn by itself, so no message of the person's starts it. */
+  initiator?: "agent";
+  /** Codex already started another turn. Take it after closing this one. */
+  nextAgentTurn?: () => boolean;
   mentions: PluginMention[];
   images: PromptImage[];
   references: PromptReference[];
@@ -1249,15 +1267,83 @@ export class AgentManager {
       throw cause;
     }
 
-    const error = lastAssistantError(managed.session.messages);
+    return this.#runCompleted(project.id, active, managed.session);
+  }
+
+  /** Ends a run whose session finished: failed if its last answer did. */
+  #runCompleted(projectId: string, active: ActiveTurn, session: CodingSession): AgentRunResult {
+    const error = lastAssistantError(session.messages);
     if (error) {
-      this.#markError(project.id, active, error);
+      this.#markError(projectId, active, error);
       throw new Error(error.message);
     }
-    this.#completeOpenItems(project.id, active, "completed");
-    this.#setState(project.id, active.conversationId, { status: "idle" });
-    this.events.publish(project.id, "agent.completed", {}, eventScope(active));
+    this.#completeOpenItems(projectId, active, "completed");
+    this.#setState(projectId, active.conversationId, { status: "idle" });
+    this.events.publish(projectId, "agent.completed", {}, eventScope(active));
     return "completed";
+  }
+
+  /**
+   * Shows a turn the coding agent began by itself, such as when its background
+   * work ended, as a turn of the conversation: it runs, can be stopped, and
+   * messages sent meanwhile wait for it.
+   */
+  #startAgentTurn(project: ProjectState, conversation: StoredConversation, done: Promise<void>): void {
+    const key = conversationKey(project.id, conversation.summary.id);
+    const managed = this.#sessions.get(key);
+    if (!managed || this.#activeTurns.has(key) || this.#closing) return;
+    const active: ActiveTurn = {
+      project,
+      projectId: project.id,
+      conversationId: conversation.summary.id,
+      turnId: randomUUID(),
+      prompt: "",
+      initiator: "agent",
+      mentions: [],
+      images: [],
+      references: [],
+      attachmentContext: "",
+      attachments: [],
+      mode: "normal",
+      conversation,
+      status: "running",
+      assistantItemIds: new Map(),
+      assistantTextNormalizers: new Map(),
+      completedAssistantIndexes: new Set(),
+      assistantSequence: 0,
+      thinkingSequence: 0,
+      preparingToolItemIds: new Map(),
+      toolItemIds: new Map(),
+      items: new Map(),
+      checkpoints: [],
+      // A message sent meanwhile is announced as the next turn when it starts.
+      userMessageStarted: true,
+    };
+    this.#activeTurns.set(key, active);
+    this.#setState(project.id, active.conversationId, { status: "running" });
+    const started = this.events.publish(project.id, "agent.started", { prompt: "", initiator: "agent" }, eventScope(active));
+    active.startedEventId = started.id;
+    active.startedAt = Date.parse(started.timestamp);
+    const execution = done.then(() => {
+      if (isCancelling(active)) {
+        this.#markCancelled(project.id, active);
+        return "cancelled" as const;
+      }
+      return this.#runCompleted(project.id, active, managed.session);
+    });
+    let run: Promise<AgentRunResult>;
+    run = execution.then(
+      async (result) => {
+        await this.#finishRun(project, active, run, result);
+        return result;
+      },
+      async (cause) => {
+        await this.#finishRun(project, active, run);
+        throw cause;
+      },
+    );
+    this.#runs.add(run);
+    void run.catch(() => {});
   }
 
   async cancel(projectId: string, conversationId: string, turnId: string): Promise<void> {
@@ -1579,10 +1665,23 @@ export class AgentManager {
     });
   }
 
+  nativeActivity(projectId: string, conversationId: string): NativeActivity | undefined {
+    return this.#sessions.get(conversationKey(projectId, conversationId))?.session.nativeActivity?.();
+  }
+
+  async cancelNativeTask(projectId: string, conversationId: string, id: string): Promise<void> {
+    const session = this.#sessions.get(conversationKey(projectId, conversationId))?.session;
+    if (!session?.cancelNativeTask) throw new Error("The agent has no active native tasks");
+    await session.cancelNativeTask(id);
+  }
+
   answerApproval(projectId: string, conversationId: string, requestId: string, decision: ApprovalDecision): void {
     const key = conversationKey(projectId, conversationId);
     const pending = this.#approvals.get(key)?.get(requestId);
-    if (!pending) throw new Error("Approval request is no longer active");
+    if (!pending) {
+      if (this.#sessions.get(key)?.session.answerNativeApproval?.(requestId, decision)) return;
+      throw new Error("Approval request is no longer active");
+    }
     if (decision === "allow-always" && !pending.item.request.always) throw new Error("This request can only be allowed once");
     this.#approvals.get(key)?.delete(requestId);
     pending.removeAbortListener?.();
@@ -1608,6 +1707,7 @@ export class AgentManager {
     if (!active) return [];
     const timestamp = active.startedAt === undefined ? {} : { timestamp: active.startedAt };
     const contexts = promptContextLabels(active.attachmentContext);
+    if (active.initiator === "agent") return [...active.items.values()];
     return [{
       id: `${active.turnId}:user`,
       turnId: active.turnId,
@@ -1721,10 +1821,13 @@ export class AgentManager {
         this.#finishQuestionnaire(projectId, active, pending, { cancelled: true, answers: [] });
       }
       if (active.images.length && active.startedEventId !== undefined) this.events.expireThrough(projectId, active.startedEventId);
-      if ((this.#pendingPrompts.get(key)?.length ?? 0) > 0 || (this.#steeringPrompts.get(key)?.length ?? 0) > 0) {
-        this.#sessions.get(key)?.session.clearQueue?.();
+      // If Codex is already running its next turn, queued messages follow that turn.
+      if (this.#closing || !active.nextAgentTurn?.()) {
+        if ((this.#pendingPrompts.get(key)?.length ?? 0) > 0 || (this.#steeringPrompts.get(key)?.length ?? 0) > 0) {
+          this.#sessions.get(key)?.session.clearQueue?.();
+        }
+        this.#clearPending(projectId, active.conversationId);
       }
-      this.#clearPending(projectId, active.conversationId);
       if (result === "completed" && !this.#closing) this.options.onRunCompleted?.(project);
       this.#flushInvalidatedProject(projectId);
     });
@@ -1816,6 +1919,7 @@ export class AgentManager {
         this.#activeTurns.delete(key);
         this.#setState(project.id, active.conversationId, { status: "idle" });
         this.events.publish(project.id, "agent.cancelled", {}, eventScope(active));
+        if (!this.#closing) active.nextAgentTurn?.();
         this.#flushInvalidatedProject(project.id);
         return;
       }
@@ -1826,6 +1930,7 @@ export class AgentManager {
       this.#activeTurns.delete(key);
       this.#setState(project.id, active.conversationId, error ? { status: "error", error } : { status: "idle" });
       this.events.publish(project.id, error ? "agent.error" : "agent.completed", error ? { error } : {}, eventScope(active));
+      if (!this.#closing) active.nextAgentTurn?.();
       this.#flushInvalidatedProject(project.id);
     }
   }
@@ -1887,9 +1992,17 @@ export class AgentManager {
       await Promise.resolve(session.dispose()).catch(() => {});
       throw new Error("Agent manager is closing");
     }
-    const unsubscribe = session.subscribe((event) => this.#forwardEvent(project.id, conversation.summary.id, event));
+    const unsubscribe = session.subscribe((event) => event.type === "agent_turn_start"
+      ? this.#startAgentTurn(project, conversation, event.done)
+      : this.#forwardEvent(project.id, conversation.summary.id, event));
     const managed: ManagedSession = { session, unsubscribe, lastUsed: Date.now(), ...(session.runtime ? { runtimeRevision: runtimeRevisions.get(session.runtime) ?? 0 } : {}) };
     this.#sessions.set(key, managed);
+    session.onAgentTurnReady?.((start) => {
+      if (this.#closing || this.#sessions.get(key) !== managed) return;
+      const active = this.#activeTurns.get(key);
+      if (active) active.nextAgentTurn = start;
+      else start();
+    });
     this.#idleSessionSweep ??= setInterval(() => this.#releaseIdleSessions(), IDLE_SESSION_SWEEP_MS);
     this.#idleSessionSweep.unref();
     return managed;
@@ -1921,6 +2034,7 @@ export class AgentManager {
       active.checkpointId = undefined;
       active.prompt = started.prompt;
       active.source = undefined;
+      active.initiator = undefined;
       active.mentions = started.mentions;
       active.images = started.images;
       active.references = started.references;
@@ -3001,7 +3115,7 @@ function toolPlan(result: unknown): PlanState | undefined {
     if (status !== "pending" && status !== "in_progress" && status !== "completed") return [];
     return [{ step: item.step, status }];
   });
-  if (steps.length !== candidate.steps.length || steps.length === 0) return undefined;
+  if (steps.length !== candidate.steps.length) return undefined;
   return {
     ...(typeof candidate.explanation === "string" && candidate.explanation ? { explanation: candidate.explanation } : {}),
     steps,
